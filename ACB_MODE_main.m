@@ -1,157 +1,182 @@
-% ACB_MODE_main.m
-% Adaptive-Constrained Bi-objective Multi-objective DE for VRP-C
+function [result, routeFigure] = ACB_MODE_main(instance, varargin)
+%ACB_MODE_MAIN Solve a fixed-group crowdsourced vehicle routing instance.
+%   ACB_MODE_MAIN runs RC101 with the default options and shows its routes.
+%   RESULT = ACB_MODE_MAIN('rc102','Seed',42) selects an instance and seed.
+%   RESULT = ACB_MODE_MAIN('rc101','ProgressiveSeeding','fill','Seed',42)
+%   runs the guarded two-track solver with duplicate replacement enabled.
+%   [RESULT,ROUTEFIGURE] also returns the figure handle when ShowFigure is true.
+%   See README.md for available options and the output files.
 
-clear; clc; rng(0);
-
-%% ========================= PARAMETERS =========================
-instance_name = 'rc102.txt';   % input instance (Solomon style)
-NP = 50;                       % population size
-GenMax = 100;                  % max generations
-F0 = 1.0; Cr0 = 0.2;           % base DE parameters (mutate/crossover)
-pLS = 0.5;                     % probability to run local search on offspring
-archiveMax = 200;              % archive capacity
-TR_default = 15;               % default TR for LNS (can be adapted)
-
-% Vehicle/driver parameters (example for RC1)
-v_num_full = [10, 40];         % [min, max] full-time drivers
-v_num_part = [1, 15];          % [min, max] part-time drivers
-cap_full = 200; cap_part = 150;
-rate_full = 2; rate_part = 3;
-r2_part = 100; e2_part = 200;   % part-time window (RC1 example)
-
-% ACH (adaptive constraint balance) parameters (paper-style heuristics)
-ACH.k = 5;                     % scale factor in adjustment (paper suggests small ints)
-ACH.alpha0 = 0.9;              % initial epsilon multiplier
-ACH.decay = 0.98;              % per-gen decay factor (if applicable)
-ACH.eps = 1.0;                 % initial epsilon threshold (updated adaptively)
-ACH.eps_min = 1e-6;
-
-% other parameters
-maxLSiter = 5;                 % max local search improvements per triggered solution
-verbose = true;
-
-%% ========================= 1. Read data (Solomon format) =========================
-data = importdata(instance_name);
-center = data(1,2:3);          % depot coords
-E_center = data(1,5); L_center = data(1,6);
-customers = data(2:end,2:3);
-cusnum = size(customers,1);
-demands = data(2:end,4);
-a = data(2:end,5);
-b = data(2:end,6);
-s = data(2:end,7);             % service durations
-vertexs = [center; customers];
-dist = squareform(pdist(vertexs)); % Euclidean distance matrix
-
-%% ========================= 2. Initialization (three-stage) =========================
-% We'll generate initial population by the three-stage approach described in paper:
-% (1) time-window / capacity grouping -> partition customers into full/part candidate sets
-% (2) geo/time clustering inside groups (kmeans)
-% (3) greedy/improved-CW (with timewindow checks) to produce initial routes, then encode to 3xN form
-
-population = cell(NP,1);
-objs = zeros(NP,2);
-vio = zeros(NP,1);
-
-for i=1:NP
-    % Stage A: time-window + capacity grouping
-    [full_cus, part_cus] = grouping_stage(customers, demands, a, b, cap_part, r2_part, e2_part);
-    % Stage B: clustering inside groups to get subgroups (kmeans on geographic & time)
-    [full_clusters] = cluster_stage(full_cus, customers, a, 3);  % K can be tuned
-    [part_clusters] = cluster_stage(part_cus, customers, a, 2);
-    % Stage C: greedy/improved CW per cluster to form initial routes
-    enc = threeStage_build_routes(full_clusters, part_clusters, dist, demands, a, b, s, cap_full, cap_part, v_num_full, v_num_part);
-    % Small random perturbations to increase diversity
-    enc = perturb_encoding(enc);
-    population{i} = enc;
+if nargin == 0
+    instance = 'rc101';
 end
+here = fileparts(mfilename('fullpath'));
+options = parse_options(varargin{:});
+instance = char(instance);
+if ~isfile(instance)
+    [~, label] = fileparts(instance);
+    instance = fullfile(here, 'data', [lower(label) '.txt']);
+end
+assert(isfile(instance), 'Instance not found: %s', instance);
+problem = load_vrpc(instance, options);
+comparison = struct();
+legacy = [];
+track = [];
 
-% compute initial objectives & build archive (single struct with sols/objs/vio)
-[f1_init, f2_init, vio_init] = calObjs(population, v_num_full, v_num_part, cap_full, cap_part, ...
-    rate_full, rate_part, r2_part, e2_part, demands, a, b, s, E_center, L_center, dist);
-archive = struct();
-archive.sols = population;
-archive.objs = [f1_init, f2_init];
-archive.vio = vio_init;
-
-%% ========================= 3. Main ACB-MODE loop =========================
-for gen = 1:GenMax
-    % adaptive DE parameters
-    F = max(0.5, min(1.5, F0 + 0.05*randn));
-    CR = max(0.05, min(0.9, Cr0 + 0.05*randn));
-    
-    % compute feasible ratio
-    rf = sum(archive.vio==0)/max(1,length(archive.vio));
-    % update ACH epsilon adaptively
-    ACH = updateACH(ACH, archive, gen, GenMax);
-    
-    new_pop = cell(NP,1);
-    new_objs = zeros(NP,2);
-    new_vio = zeros(NP,1);
-    
-    for i=1:NP
-        % Neighborhood selection using R(p|q) concept
-        neigh = neighborhood_by_R(archive, i, NP, rf);
-        [p1,p2,p3] = select_parents_from_neighborhood(neigh, length(archive.sols));
-        x1 = archive.sols{p1}; x2 = archive.sols{p2}; x3 = archive.sols{p3};
-        xi = archive.sols{min(i,length(archive.sols))};
-        % Hybrid DE in continuous mapping -> decode -> repair
-        u = hybridDE_and_decode(x1,x2,x3,xi,F,CR,cusnum,v_num_full,v_num_part);
-        % possibly local search (neighborhood-based LNS or 2-opt)
-        if rand < pLS
-            u = local_search_triggered(u, demands, a, b, s, cap_full, cap_part, TR_default, dist, ACH);
+if isempty(char(options.RouteFile))
+    previousRng = rng;
+    restoreRng = onCleanup(@() rng(previousRng)); %#ok<NASGU>
+    if strcmp(options.Initialization,'guarded')
+        legacyOptions = options;
+        legacyOptions.ConstraintHandling = 'cdp';
+        legacyOptions.ArchiveEvaluation = false;
+        legacy = solve_track(problem,legacyOptions,'original','existing');
+        baseline = legacy.front;
+        baselineSelected = legacy.selected;
+        try
+            track = solve_track(problem,options,'progressive',options.Neighborhood);
+        catch failure
+            if ~any(strcmp(failure.identifier,{'ACMODE:ProgressiveInitialization','ACMODE:NoFeasibleFront'}))
+                rethrow(failure);
+            end
+            warning('ACMODE:GuardedFallback','Progressive track unavailable: %s',failure.message);
         end
-        % ensure driver constraints (split/merge)
-        u = ensureDriverConstraints(u, v_num_full, v_num_part);
-        % evaluate
-        [f1,f2,viol] = calObj(u, v_num_full, v_num_part, cap_full, cap_part, ...
-            rate_full, rate_part, r2_part, e2_part, demands, a, b, s, E_center, L_center, dist);
-        new_pop{i} = u; new_objs(i,:) = [f1,f2]; new_vio(i) = viol;
+        front = baseline;
+        if ~isempty(track)
+            front = pareto_front([baseline track.front]);
+        end
+    else
+        track = solve_track(problem,options,options.Initialization,options.Neighborhood);
+        baseline = track.beforeRefinement;
+        baselineSelected = track.beforeSelected;
+        front = track.front;
     end
-    
-    % Combine and selection via ACH-based comparator (epsilons + CDP integration)
-    all_pop = [archive.sols(:); new_pop(:)];
-    all_objs = [archive.objs; new_objs];
-    all_vio = [archive.vio(:); new_vio];
-    % selection: prefer feasible; else epsilon-based compare; then nondominated & diversity
-    [next_pop, next_objs, next_vio] = selection_ACB_MODE(all_pop, all_objs, all_vio, NP, ACH);
-    
-    % update archive as single struct
-    archive.sols = next_pop;
-    archive.objs = next_objs;
-    archive.vio = next_vio;
-    
-    if verbose
-        feas = sum(next_vio==0);
-        fprintf('Gen %d: feasible=%d, minF1=%.2f, minF2=%.2f, eps=%.4g\n', gen, feas, min(next_objs(:,1)), min(next_objs(:,2)), ACH.eps);
+    [selected, covered] = protected_selection(front,baseline,baselineSelected,options.Representative);
+    if ~isempty(track) && strcmp(options.ConstraintHandling,'hybrid')
+        if isempty(legacy)
+            selected = track.selected;
+        else
+            previous = pareto_front([legacy.front track.protected]);
+            previousSelected = protected_selection(previous,legacy.front,legacy.selected,options.Representative);
+            [selected, previousCovered] = protected_selection(front,previous,previousSelected,options.Representative);
+        end
     end
-end
-
-%% ========================= 4. Results & Plotting =========================
-% get feasible front
-feas_idx = find(archive.vio==0);
-if isempty(feas_idx)
-    sols_show = archive.sols;
-    objs_show = archive.objs;
+    old = objective_values(baseline);
+    new = objective_values(front);
+    comparison = struct('baseline_min',min(old,[],1), 'final_min',min(new,[],1), ...
+        'baseline_selected',baseline(baselineSelected).obj, 'baseline_front_size',numel(baseline), ...
+        'baseline_covered',covered, 'refine_passes',options.RefinePasses, ...
+        'fallback',isempty(track));
+    if ~isempty(track)
+        comparison.track = track.statistics;
+    end
+    if ~isempty(legacy)
+        comparison.original = legacy.statistics;
+        if ~isempty(track) && strcmp(options.ConstraintHandling,'hybrid')
+            comparison.previous_guarded_selected = previous(previousSelected).obj;
+            comparison.previous_guarded_covered = previousCovered;
+        end
+    else
+        comparison.initialization = track.statistics.initialization;
+        comparison.baseline_seconds = track.statistics.evolution_seconds;
+        comparison.refinement_seconds = track.statistics.refinement_seconds;
+    end
+    defaultOutput = sprintf('%s_matlab_seed%d', problem.name, options.Seed);
+    if ~strcmp(options.Representative, 'balanced')
+        defaultOutput = [defaultOutput '_' strrep(options.Representative,'-','_')];
+    end
+    if options.RefinePasses == 0
+        defaultOutput = [defaultOutput '_baseline'];
+    else
+        defaultOutput = sprintf('%s_refined%d',defaultOutput,options.RefinePasses);
+    end
+    if ~strcmp(options.Initialization,'original')
+        defaultOutput = [defaultOutput '_' options.Initialization];
+    end
+    if ~strcmp(options.Neighborhood,'existing')
+        defaultOutput = [defaultOutput '_' options.Neighborhood];
+    end
+    if strcmp(options.ConstraintHandling,'adaptive')
+        defaultOutput = [defaultOutput '_adaptive'];
+    elseif strcmp(options.ConstraintHandling,'hybrid')
+        defaultOutput = [defaultOutput '_hybrid'];
+    end
+    if options.ArchiveEvaluation
+        defaultOutput = [defaultOutput '_archive'];
+    end
+    if ~strcmp(options.Initialization,'original') && ~strcmp(options.ProgressiveSeeding,'original')
+        defaultOutput = [defaultOutput '_' options.ProgressiveSeeding '_seed'];
+    end
+    mode = 'optimize';
 else
-    sols_show = archive.sols(feas_idx);
-    objs_show = archive.objs(feas_idx,:);
+    [front, selected] = read_saved_front(problem, char(options.RouteFile));
+    defaultOutput = [problem.name '_previous_routes'];
+    mode = 'redraw';
+end
+outputDir = char(options.OutputDir);
+if isempty(outputDir)
+    outputDir = fullfile(here, 'results', defaultOutput);
+end
+if ~isfolder(outputDir)
+    [ok, message] = mkdir(outputDir);
+    assert(ok, 'Could not create output directory: %s', message);
+end
+result = export_results(problem, front, selected, options, outputDir, mode, comparison);
+if strcmp(mode,'optimize')
+    write_front(problem, baseline, baselineSelected, fullfile(outputDir,'baseline_pareto.csv'));
+    if ~isempty(track)
+        write_front(problem, track.initialPopulation, 0, fullfile(outputDir,'initial_population.csv'));
+        write_front(problem, track.beforeRelay, track.beforeRelaySelected, fullfile(outputDir,'pre_relay_pareto.csv'));
+        write_front(problem, track.front, track.selected, fullfile(outputDir,'track_pareto.csv'));
+        if ~isempty(track.trace)
+            write_constraint_trace(track.trace,fullfile(outputDir,'constraint_trace.csv'));
+        end
+        if strcmp(options.ConstraintHandling,'hybrid')
+            write_front(problem,track.protected,track.protectedSelected,fullfile(outputDir,'cdp_track_pareto.csv'));
+            write_hybrid_trace(track.hybridTrace,fullfile(outputDir,'hybrid_trace.csv'));
+        end
+    end
+    if ~isempty(legacy)
+        write_front(problem, legacy.initialPopulation, 0, fullfile(outputDir,'original_initial_population.csv'));
+    end
+end
+fprintf('%s | solution %d of %d | f1=%.6f | f2=%.6f | violation=%.6g\n', ...
+    problem.name, selected, numel(front), result.f1, result.f2, result.violation);
+caption = route_caption(result);
+routeFigure = draw_vrpc_routes(problem.data(:,2:3),front(selected).routes, ...
+    outputDir,options.ShowFigure,caption);
+fprintf('Files written to %s\n', outputDir);
 end
 
-hv = calculateHV(objs_show);
-E_val = calculateE(objs_show);
-fprintf('\nFinal HV=%.6f, E=%.6f\n', hv, E_val);
+function caption = route_caption(result)
+if strcmp(result.mode,'redraw')
+    selection = 'Saved route';
+else
+    switch result.selection
+        case 'min-f1'
+            selection = 'Shortest route preserving baseline objectives';
+        case 'min-f2'
+            selection = 'Lowest payment preserving baseline objectives';
+        otherwise
+            selection = 'Balanced route';
+    end
+end
+caption = {sprintf('%s  |  %s',result.instance,selection), ...
+    sprintf('f1 = %.2f  |  f2 = %.2f  |  Solution %d of %d', ...
+        result.f1,result.f2,result.solution_id,result.pareto_size)};
+end
 
-% draw best (min F1) solution
-[~, idx_best] = min(objs_show(:,1));
-best_sol = sols_show{idx_best};
-figure; drawRoutes(best_sol, vertexs);
-title('Result routes (full-time: blue solid; part-time: cyan dashed)');
+function write_constraint_trace(trace,path)
+[fid, closer] = open_output_file(path,'w'); %#ok<ASGLU>
+fprintf(fid,['generation,feasible_before,objective_probability,epsilon,aggregate_delta,' ...
+    'objective_comparisons,constraint_comparisons,accepted,accepted_infeasible,' ...
+    'feasible_to_infeasible,feasible_after,feasible_archive_size,de_trial_vectors\n']);
+fprintf(fid,[repmat('%.12g,',1,12) '%.12g\n'],trace.');
+end
 
-% Pareto front scatter
-figure;
-scatter(archive.objs(:,1), archive.objs(:,2), 36, 'r', 'filled'); hold on;
-xlabel('F1 (Total distance)'); ylabel('F2 (Total pay)');
-title('Pareto candidate set');
-grid on;
-
+function write_hybrid_trace(trace,path)
+[fid, closer] = open_output_file(path,'w'); %#ok<ASGLU>
+fprintf(fid,['stage,step,epsilon,infeasible_pool,eligible,repair_attempts,' ...
+    'repair_successes,kept_repaired,new_pareto_points\n']);
+fprintf(fid,[repmat('%.12g,',1,8) '%.12g\n'],trace.');
+end
