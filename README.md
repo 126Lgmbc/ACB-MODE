@@ -81,8 +81,4 @@ To redraw the selected plan from a previous run, pass the path to its `pareto.cs
 | `data/`, `examples/` | Benchmark instances and an example route figure. |
 
 ## References
-
-This fixed-group implementation draws on the VRP-C model and ACMODE search in Hou et al. and the progressive initialization, constraint balancing, and route refinement ideas in Tang et al. The example above reports this implementation's own run.
-
-- Hou et al. (2025). *Adaptive constrained multi-objective differential evolution algorithm for vehicle routing problem considering crowdsourcing delivery*. Applied Soft Computing, 169, 112517. [Publisher](https://www.sciencedirect.com/science/article/pii/S1568494624012912)
 - Tang et al. (2026). *Adaptive Constraint-Balancing Multi-Objective Differential Evolution Algorithm for Vehicle Routing Problem Considering Crowdsourced Delivery*. Algorithms, 19(12), 1075. [Publisher](https://www.mdpi.com/1999-4893/19/12/1075)
