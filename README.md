@@ -1,4 +1,4 @@
-# ACB-MODE for Fixed-Group Crowdsourced Vehicle Routing
+# Adaptive Constraint-Balancing Multi-Objective Differential Evolution Algorithm for Vehicle Routing Problem Considering Crowdsourced Delivery
 
 This MATLAB implementation solves a bi-objective vehicle routing problem with full-time and part-time drivers. It minimizes total travel distance (`f1`) and total driver payment (`f2`) subject to customer time windows, driver availability, vehicle capacity, and fleet limits. The solver uses fixed customer groups, multi-objective differential evolution, and route-level refinement.
 
